@@ -63,7 +63,10 @@ func CmdHelp(ctx CmdContext, args []string, w io.Writer, errW io.Writer, stdin i
 	fmt.Fprintln(w, "SEARCH")
 	fmt.Fprintln(w, "  grep [-EFinrRohcvl] <pattern> [path]    Search for pattern in files")
 	fmt.Fprintln(w, "    Basic regex by default; -E extended regex; -F fixed strings; use -E 'a|b' for multiple patterns")
-	fmt.Fprintln(w, "  find [-L] [path] [-name pat] [-type f|d|l] Find files (-L follows aliases)")
+	fmt.Fprintln(w, "  find [-L] [path] [-name pat|-iname pat] [-type f|d|l] Find files (-L follows aliases)")
+	fmt.Fprintln(w, "    -path pat / -ipath pat match full virtual paths; -iname / -ipath ignore case")
+	fmt.Fprintln(w, "    -maxdepth N / -mindepth N limit depth (starting point is 0); predicates are ANDed")
+	fmt.Fprintln(w, "    Quote patterns; path wildcards match slashes; find --help shows this entry")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "TEXT PROCESSING")
 	fmt.Fprintln(w, "  sort [-r|-n|-u|-f|-k N|-t SEP]          Sort lines")
@@ -116,6 +119,7 @@ func CmdHelp(ctx CmdContext, args []string, w io.Writer, errW io.Writer, stdin i
 		fmt.Fprintln(w, "    Put the body on following lines and EOF alone on the final line")
 		fmt.Fprintln(w, "  tee <file>                               Pass stdin to stdout and a file")
 		fmt.Fprintln(w, "  patch <file>                             Apply a unified diff (atomic)")
+		fmt.Fprintln(w, "  replace [-n] [--all] <file> <old> <new>   Replace literal text; exactly one match unless --all")
 		fmt.Fprintln(w, "  sed -i 's/a/b/' <file>                   Edit a file in place")
 		fmt.Fprintln(w, "  sed -i '/pat/a\\<text>' <file>           Append after matching lines in place")
 		fmt.Fprintln(w, "  mkdir [-p] <dir>                         Create directories")
@@ -162,5 +166,6 @@ func CmdHelp(ctx CmdContext, args []string, w io.Writer, errW io.Writer, stdin i
 	fmt.Fprintln(w, "  skills                                   Show Agent Skills usage and installed instructions")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Pipes are supported: grep pattern /dir | head -5 | sort -u")
+	fmt.Fprintln(w, "Input redirection (< file) is not supported; use cat file | cmd.")
 	return 0
 }

@@ -656,6 +656,93 @@ func TestWriteEventPreservesInvocationAndSessionCorrelation(t *testing.T) {
 	}
 }
 
+func TestWriteEventsDistinguishMovesAndGeneratedMaintenance(t *testing.T) {
+	service, err := analytics.New(config.AnalyticsConfig{
+		Dir: filepath.Join(t.TempDir(), "analytics"),
+		Log: config.AnalyticsLogConfig{Compress: "none"},
+	}, analytics.Deps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.Start(context.Background())
+	p := &analyticsPlugin{service: service}
+	oldHash := hashContent([]byte("original"))
+	service.Record(t.Context(), analytics.Event{ID: analytics.NewID(), Time: time.Now().UTC(), Type: "doc.scalars", Fields: map[string]any{
+		"path": "/docs/index.md", "content_hash": oldHash, "after": service.ComputeScalars("/docs/index.md", []byte("original")).Scalars,
+	}})
+	service.Record(t.Context(), analytics.Event{ID: analytics.NewID(), Time: time.Now().UTC(), Type: "doc.read", Fields: map[string]any{
+		"path": "/docs/index.md", "content_hash": oldHash,
+	}})
+	info := CommitInfo{
+		ID:          "move-index",
+		Attribution: Attribution{Principal: "alice", Extra: map[string]string{"invocation_id": "move-command"}},
+		ChangeSet: vfs.ChangeSet{
+			Changes: []vfs.Change{
+				{Target: "/docs/index.md", Action: vfs.ChangeActionRemove},
+				{Target: "/other/index.md", Action: vfs.ChangeActionWrite, Write: &vfs.WriteChange{Bytes: []byte("original")}},
+				{Target: "/other/index.md", Action: vfs.ChangeActionWrite, Write: &vfs.WriteChange{Bytes: []byte("refreshed"), Generated: true}},
+			},
+			Moves: []vfs.Move{{From: 0, To: 1}},
+		},
+	}
+	if err := p.observeWrites(func(context.Context, CommitInfo) error { return nil })(context.Background(), info); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := service.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var events []analytics.Event
+	if err := service.EventSource().Scan(context.Background(), analytics.EventFilter{Types: []string{"doc.write"}}, func(e analytics.Event) error {
+		events = append(events, e)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %#v; want one move and one refresh", events)
+	}
+	move, refresh := events[0], events[1]
+	if move.Fields["action"] != "move" || move.Fields["from"] != "/docs/index.md" || move.Fields["content_hash"] != hashContent([]byte("original")) || move.Fields["generated"] == true {
+		t.Fatalf("move = %#v", move)
+	}
+	if refresh.Fields["generated"] != true || refresh.Fields["content_hash"] != hashContent([]byte("refreshed")) || refresh.Fields["from"] != nil {
+		t.Fatalf("refresh = %#v", refresh)
+	}
+	wantScalars := service.ComputeScalars("/other/index.md", []byte("refreshed"))
+	encoded, err := json.Marshal(refresh.Fields["after"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEncoded, err := json.Marshal(wantScalars.Scalars)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != string(wantEncoded) || refresh.Time.Before(move.Time) {
+		t.Fatalf("refresh needs ordered final scalars: %s, want %s", encoded, wantEncoded)
+	}
+	for _, event := range events {
+		if event.Fields["path"] != "/other/index.md" || event.Fields["commit_id"] != info.ID || event.InvocationID != "move-command" || analytics.IsAuthoredWrite(event) {
+			t.Fatalf("maintenance attribution = %#v", event)
+		}
+	}
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "other"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "other", "index.md"), []byte("refreshed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := analytics.FileUsage(t.Context(), service.EventSource(), service.NewContentFacts(NewDirFS(root, config.FilesConfig{})), "/", analytics.EventFilter{})
+	if err != nil || len(usage) != 1 {
+		t.Fatalf("usage=%+v err=%v", usage, err)
+	}
+	if usage[0].Reads != 1 || usage[0].ContentHash != refresh.Fields["content_hash"] || usage[0].Scalars["tokens"] != wantScalars.Scalars["tokens"] || len(usage[0].ColdUnits) != 1 || *usage[0].ColdUnits[0].Lines != (analytics.LineRange{Start: 1, End: 1}) {
+		t.Fatalf("persisted refresh retained stale source content or coverage: %+v", usage[0])
+	}
+}
+
 func TestPrometheusExportPreservesJSONServerMetrics(t *testing.T) {
 	service, err := analytics.New(config.AnalyticsConfig{
 		Dir: filepath.Join(t.TempDir(), "analytics"),
@@ -718,6 +805,55 @@ func TestAnalyticsAggregationPaginatesAfterMaterialization(t *testing.T) {
 	}
 	if materialized.Window.Limit != 1 || materialized.Window.Extra["_offset"] != "" {
 		t.Fatalf("presentation window leaked offset into aggregation params: %#v", materialized.Window)
+	}
+}
+
+func TestAnalyticsPositionMapsBypassHTTPPagination(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "map.md"), []byte("one\ntwo\nthree\nfour\nfive\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service, err := analytics.New(config.AnalyticsConfig{
+		Dir: filepath.Join(t.TempDir(), "analytics"), Log: config.AnalyticsLogConfig{Compress: "none"},
+		Aggregations: config.AnalyticsAggregationConfig{Store: "file"},
+	}, analytics.Deps{FS: NewDirFS(root, config.FilesConfig{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := service.Facts().Stat(t.Context(), "/map.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.Start(t.Context())
+	service.Record(t.Context(), analytics.Event{Type: "doc.hit", Fields: map[string]any{"path": current.Path, "content_hash": current.ContentHash, "unit": analytics.ContentUnit{Lines: &analytics.LineRange{Start: 2, End: 3}}}})
+	if err := service.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	plugin := &analyticsPlugin{service: service}
+	for _, name := range []string{"least-used-lines", "most-used-lines"} {
+		for _, page := range []string{"1", "2"} {
+			query := "?path=/map.md&order=position&limit=1&page=" + page + "&fresh=true"
+			request := httptest.NewRequest("GET", "/analytics/aggregations/"+name+query, nil)
+			request.SetPathValue("name", name)
+			recorder := httptest.NewRecorder()
+			plugin.aggregation(recorder, request)
+			var got analytics.Materialized
+			if err := json.Unmarshal(recorder.Body.Bytes(), &got); err != nil {
+				t.Fatalf("response %d: %v\n%s", recorder.Code, err, recorder.Body.String())
+			}
+			want := [][]any{{"/map.md", float64(1), float64(1), nil, float64(0), float64(0)}, {"/map.md", float64(2), float64(3), nil, float64(0), float64(1)}, {"/map.md", float64(4), float64(5), nil, float64(0), float64(0)}}
+			if recorder.Code != http.StatusOK || !reflect.DeepEqual(got.Table.Rows, want) {
+				t.Fatalf("%s page %s: response=%d rows=%v want=%v", name, page, recorder.Code, got.Table.Rows, want)
+			}
+			request = httptest.NewRequest("GET", "/analytics/"+name+query, nil)
+			request.SetPathValue("name", name)
+			recorder = httptest.NewRecorder()
+			plugin.dashboard(recorder, request)
+			body := recorder.Body.String()
+			if strings.Count(body, "<td>/map.md</td>") != 3 || strings.Contains(body, `aria-label="Table pages"`) {
+				t.Fatalf("%s page %s: HTML must show all ranges without pagination: %s", name, page, body)
+			}
+		}
 	}
 }
 

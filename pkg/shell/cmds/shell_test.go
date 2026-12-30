@@ -94,6 +94,57 @@ func TestVariableAssignment(t *testing.T) {
 	}
 }
 
+func TestArithmeticExpansionRejected(t *testing.T) {
+	for _, command := range []string{
+		`echo $((2+3))`,
+		`x=$((2+3)); echo "x=[$x] exit=$?"`,
+		`L=5; echo "a=[$((L-1))] b=[$((2+3))]"`,
+		"sed -i \"$((2-1))a\\\nz\" /docs/arithmetic.txt",
+		`head -n $((5-1)) /docs/arithmetic.txt > /docs/arithmetic.txt`,
+		`echo changed > /docs/arithmetic.txt; echo $((2+3))`,
+		`echo $(echo $((2+3))) > /docs/arithmetic.txt`,
+		`echo ${UNSET:-$((2+3))} > /docs/arithmetic.txt`,
+		`for n in $((2+3)); do echo changed > /docs/arithmetic.txt; done`,
+		`echo changed > "$((2+3))"`,
+		`export N=$((2+3))`,
+	} {
+		t.Run(command, func(t *testing.T) {
+			fs := testFS()
+			const original = "a\nb\nc\n"
+			fs.AddFile("/docs/arithmetic.txt", original)
+			out, errOut, code := execCmd(t, fs, command)
+			if code == 0 || out != "" || !strings.Contains(errOut, "arithmetic expansion") || !strings.Contains(errOut, "use expr") {
+				t.Fatalf("code=%d stdout=%q stderr=%q, want arithmetic expansion error", code, out, errOut)
+			}
+			content, err := fs.ReadFile("/docs/arithmetic.txt")
+			if err != nil || string(content) != original {
+				t.Fatalf("file changed: content=%q err=%v", content, err)
+			}
+		})
+	}
+}
+
+func TestArithmeticExpansionLiteralAndCommandSubstitution(t *testing.T) {
+	for _, command := range []string{
+		`echo '$((2+3))'`,
+		`echo "\$((2+3))"`,
+		`TEXT='$((2+3))'; echo "$TEXT"`,
+		"cat <<EOF\n$((2+3))\nEOF",
+		`echo $(echo '$((2+3))')`,
+	} {
+		out, errOut, code := execCmd(t, testFS(), command)
+		if code != 0 || errOut != "" || out != "$((2+3))\n" {
+			t.Errorf("%s: code=%d stdout=%q stderr=%q, want literal arithmetic text", command, code, out, errOut)
+		}
+	}
+	// Command substitution (including a subshell) remains the supported way
+	// to use expr's output as a word.
+	out, errOut, code := execCmd(t, testFS(), `echo $(expr 2 + 3); echo $( (expr 7 - 3) ); echo $((expr 9 - 2) ); echo "$((expr 8 - 5) )"`)
+	if code != 0 || errOut != "" || out != "5\n4\n7\n3\n" {
+		t.Fatalf("expr substitution: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+}
+
 func TestVariableDefault(t *testing.T) {
 	sh := shell.NewShell(testFS())
 	var out bytes.Buffer
@@ -115,6 +166,54 @@ func TestForLoop(t *testing.T) {
 	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
 	if len(lines) != 3 || lines[0] != "a" || lines[2] != "c" {
 		t.Errorf("for loop: got %q", out)
+	}
+}
+
+func TestForLoopGlobExpansion(t *testing.T) {
+	fs := testFS()
+	fs.AddFile("/docs/active/alpha.md", "alpha\n")
+	fs.AddFile("/docs/active/another file.md", "another\n")
+	fs.AddFile("/docs/active/beta.md", "beta\n")
+	fs.AddFile("/docs/active/.absent.md", "hidden\n")
+	fs.AddFile("/docs/active/alpha.txt", "not markdown\n")
+
+	const matches = "[/docs/active/alpha.md]\n[/docs/active/another file.md]\n"
+	for _, tt := range []struct {
+		name, words, want string
+	}{
+		{"relative", "active/a*.md", matches},
+		{"absolute", "/docs/active/a*.md", matches},
+		{"bare", "a*.md", matches},
+		{"quoted prefix", `"/docs/active/"a*.md`, matches},
+		{"variable pattern", "$PATTERN", matches},
+		{"question mark", "active/alph?.md", "[/docs/active/alpha.md]\n"},
+		{"no match", "active/missing*.md", "[active/missing*.md]\n"},
+		{"single quoted", "'active/a*.md'", "[active/a*.md]\n"},
+		{"double quoted", `"active/a*.md"`, "[active/a*.md]\n"},
+		{"escaped", `active/a\*.md`, "[active/a*.md]\n"},
+		{"quoted variable", `"$PATTERN"`, "[active/a*.md]\n"},
+		{"mixed list", "before active/a*.md after", "[before]\n" + matches + "[after]\n"},
+		{"multiple variable patterns", "$PATTERNS", matches + "[/docs/active/beta.md]\n"},
+		{"multiple command substitution patterns", `$(echo 'active/a*.md active/b*.md')`, matches + "[/docs/active/beta.md]\n"},
+		{"split before glob", "$SPACE_PATTERN", "[active/another]\n[/docs/readme.md]\n"},
+		{"quoted space prefix", `"active/another "*.md`, "[/docs/active/another file.md]\n"},
+		{"split with quoted suffix", `$WORDS" *.md"`, "[one]\n[two *.md]\n"},
+		{"split with literal affixes", `pre${WORDS}post`, "[preone]\n[twopost]\n"},
+		{"whitespace boundaries", `pre${PADDED}post`, "[pre]\n[one]\n[two]\n[post]\n"},
+		{"empty variable", `$UNSET`, ""},
+		{"empty quoted variable", `"$UNSET"`, "[]\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cwd := "/docs"
+			if tt.name == "bare" {
+				cwd = "/docs/active"
+			}
+			command := `cd ` + cwd + `; PATTERN='active/a*.md'; PATTERNS='active/a*.md active/b*.md'; SPACE_PATTERN='active/another *.md'; WORDS='one two'; PADDED=' one two '; for f in ` + tt.words + `; do echo "[$f]"; done`
+			out, errOut, code := execCmd(t, fs, command)
+			if code != 0 || errOut != "" || out != tt.want {
+				t.Fatalf("got stdout=%q stderr=%q code=%d; want stdout=%q stderr empty code=0", out, errOut, code, tt.want)
+			}
+		})
 	}
 }
 
@@ -246,6 +345,52 @@ func TestExitStatusParamAfterParseError(t *testing.T) {
 	sh.ExecPipeline("echo $?", &out, &bytes.Buffer{}, nil)
 	if got := strings.TrimSpace(out.String()); got != "2" {
 		t.Errorf("$? after parse error: got %q, want %q", got, "2")
+	}
+}
+
+func TestInputRedirectionRejectedBeforeExecution(t *testing.T) {
+	for _, command := range []string{
+		"sha256sum < /docs/notes.txt",
+		"wc -l</docs/notes.txt",
+		"read x < /docs/notes.txt",
+		"< /docs/notes.txt cat",
+		"echo must-not-run; cat < /docs/notes.txt",
+		"echo must-not-run | cat < /docs/notes.txt",
+		"value=$(sha256sum < /docs/notes.txt); echo must-not-run",
+		`echo "$(cat </docs/notes.txt)"`,
+		`echo "${missing:-$(cat < /docs/notes.txt)}"`,
+		`for x in </docs/notes.txt; do echo "$x"; done`,
+		`echo must-not-run; for x in before < /docs/notes.txt; do echo "$x"; done`,
+		"cat <<EOF</docs/notes.txt\nbody\nEOF\necho must-not-run",
+		"cat <<-EOF</docs/notes.txt\n\tbody\n\tEOF\necho must-not-run",
+	} {
+		t.Run(command, func(t *testing.T) {
+			out, errOut, code := execCmd(t, testFS(), command)
+			if code != 2 || out != "" || !strings.Contains(errOut, "parse error: input redirection '<' is not supported") || !strings.Contains(errOut, "cat file | cmd") {
+				t.Fatalf("stdout=%q stderr=%q exit=%d", out, errOut, code)
+			}
+		})
+	}
+}
+
+func TestLiteralLessThanAndHeredoc(t *testing.T) {
+	for _, command := range []string{
+		`echo '<'`,
+		`echo "<"`,
+		`echo \<`,
+		`value='<'; echo "$value"`,
+		`[[ a < b ]] && echo '<'`,
+		`[[ b < a ]] || echo '<'`,
+		"cat <<'EOF'\n<\nEOF",
+		`for x in '<'; do echo "$x"; done`,
+		`for x in "<"; do echo "$x"; done`,
+		`for x in \<; do echo "$x"; done`,
+		"cat <<'END<MARK'\n<\nEND<MARK",
+	} {
+		out, errOut, code := execCmd(t, testFS(), command)
+		if code != 0 || out != "<\n" || errOut != "" {
+			t.Errorf("%s: stdout=%q stderr=%q exit=%d", command, out, errOut, code)
+		}
 	}
 }
 

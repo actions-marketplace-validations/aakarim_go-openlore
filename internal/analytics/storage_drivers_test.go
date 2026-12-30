@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,93 @@ import (
 	"github.com/aakarim/go-openlore/internal/config"
 	"github.com/klauspost/compress/zstd"
 )
+
+func TestFileAnalyticsUpgradeRecomputesLegacyMaterialization(t *testing.T) {
+	dir := t.TempDir()
+	// This filename and five-column result were written by the unversioned
+	// store for Params{Extra: {"path": "/docs/a.md"}}.
+	legacy := `{"status":"ok","table":{"columns":["path","start","end","last_read_at","reads"],"rows":[["/docs/a.md",1,2,"2026-10-14T00:00:00Z",1]],"total":1}}`
+	if err := os.WriteFile(filepath.Join(dir, "least-used-lines-804add92bb4adf0e.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	facts := NewContentFacts(testFS{"/docs/a.md": []byte("one\ntwo\n")})
+	current, err := facts.Stat(t.Context(), "/docs/a.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := summarySource{{Type: "doc.hit", Time: time.Date(2026, 10, 14, 0, 0, 0, 0, time.UTC), Fields: map[string]any{"path": current.Path, "content_hash": current.ContentHash}}}
+	want := Table{Columns: []string{"path", "start", "end", "last_read_at", "reads", "hits"}, Rows: [][]any{{current.Path, 1, 2, (*time.Time)(nil), 0, 1}}, Total: 1}
+	for range 2 {
+		store, err := OpenFileAggregationStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registry := NewRegistry(store, func() []string { return []string{"doc.read", "doc.hit"} })
+		registry.Bind(events, facts)
+		if err := registry.RegisterAll(BuiltinAggregations()); err != nil {
+			t.Fatal(err)
+		}
+		got, err := registry.Run(t.Context(), "least-used-lines", Params{Extra: map[string]string{"path": current.Path}}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertUsageJSON(t, got.Table, want)
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSQLiteAnalyticsUpgradeInvalidatesOnlyDerivedViewsOnce(t *testing.T) {
+	path := t.TempDir() + "/analytics.db"
+	store, err := OpenSQLiteAggregationStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the previous on-disk cache format, without discarding the
+	// retained source events or content facts used to rebuild the views.
+	_, err = store.db.Exec(`PRAGMA user_version=1;
+INSERT INTO dashboard_days VALUES('usage:scope',1,'{}',0);
+INSERT INTO dashboard_views VALUES('scope','{}',1,'');
+INSERT INTO materializations VALUES('key','size-over-time','{}');
+INSERT INTO analytics_events VALUES('event',1,'doc.read','alice','{}');
+INSERT INTO files(path,size,mtime_ns,content_hash,computed_at) VALUES('/docs/a.md',3,1,'hash',1);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenSQLiteAggregationStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for table, want := range map[string]int{"dashboard_days": 0, "dashboard_views": 0, "materializations": 0, "analytics_events": 1, "files": 1} {
+		var count int
+		if err := store.db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil || count != want {
+			t.Fatalf("upgraded %s: count=%d want=%d err=%v", table, count, want, err)
+		}
+	}
+	if _, err := store.db.Exec(`INSERT INTO dashboard_days VALUES('usage:scope',1,'{}',0);
+INSERT INTO dashboard_views VALUES('scope','{}',1,'');
+INSERT INTO materializations VALUES('key','size-over-time','{}');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenSQLiteAggregationStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, table := range []string{"dashboard_days", "dashboard_views", "materializations"} {
+		var count int
+		if err := store.db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("reopen discarded current %s: count=%d err=%v", table, count, err)
+		}
+	}
+}
 
 func TestSQLiteLegacyOwnershipMigration(t *testing.T) {
 	for _, scanState := range []string{"ready", "updating", "failed"} {
